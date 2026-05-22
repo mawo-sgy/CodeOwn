@@ -105,6 +105,28 @@ const RESULTS = {
 };
 
 /* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+const QT_LABELS = {
+  qa:             "Q&A",
+  predict:        "Predict output",
+  spot_bug:       "Spot the bug",
+  fill_blank:     "Fill in blank",
+  explain_simply: "Explain simply",
+};
+
+function renderMarkdown(text) {
+  if (!text) return "";
+  const escapeAndStyle = (s) => s
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/\*\*(.+?)\*\*/gs, "<strong>$1</strong>")
+    .replace(/\*(.+?)\*/gs, "<em>$1</em>")
+    .replace(/`([^`\n]+)`/g, '<code style="background:var(--bg-2);padding:1px 5px;border-radius:3px;font-family:var(--mono);font-size:0.88em">$1</code>')
+    .replace(/\n/g, "<br>");
+  return text.split(/\n\n+/).map(escapeAndStyle).join('<br><br>');
+}
+
+/* ------------------------------------------------------------------ */
 /* Top bar                                                             */
 /* ------------------------------------------------------------------ */
 function TopBar({ panel, projectName }) {
@@ -316,7 +338,7 @@ function UploadPanel({ active, project, setProject, files, setFiles, onStart }) 
 /* ------------------------------------------------------------------ */
 /* Analysis                                                            */
 /* ------------------------------------------------------------------ */
-function AnalysisPanel({ active, project, sessionId, onBegin }) {
+function AnalysisPanel({ active, project, sessionId, difficulty, onDifficultyChange, onAnalysisComplete, onBegin }) {
   const [step, setStep] = useState(0);
   const [done, setDone] = useState(false);
   const [analysisData, setAnalysisData] = useState(null);
@@ -355,7 +377,7 @@ function AnalysisPanel({ active, project, sessionId, onBegin }) {
       body: JSON.stringify({ session_id: sessionId }),
     })
       .then((r) => r.ok ? r.json() : r.json().then((e) => Promise.reject(e.error || "Analysis failed")))
-      .then((d) => setAnalysisData(d))
+      .then((d) => { setAnalysisData(d); onAnalysisComplete && onAnalysisComplete(d); })
       .catch((err) => setAnalysisError(String(err)));
   }, [active, sessionId]);
 
@@ -454,10 +476,25 @@ function AnalysisPanel({ active, project, sessionId, onBegin }) {
           </ul>
         </div>
 
+        <div style={{ marginBottom: 20 }}>
+          <div className="eyebrow" style={{ marginBottom: 10 }}>Difficulty</div>
+          <div style={{ display: "flex", gap: 8 }}>
+            {["beginner", "junior", "senior"].map(d => (
+              <button key={d}
+                className={`btn ${difficulty === d ? "btn-primary" : "btn-ghost"}`}
+                style={{ flex: 1, justifyContent: "center" }}
+                onClick={() => onDifficultyChange(d)}
+              >
+                {d.charAt(0).toUpperCase() + d.slice(1)}
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div className="footer-bar">
           <div className="left">
             {analysisData
-              ? `${analysisData.estimated_questions} questions queued · weighted toward your weakest concepts.`
+              ? `${analysisData.concepts?.length || 0} concepts · ${difficulty} difficulty`
               : "Analysis in progress…"}
           </div>
           <div className="row">
@@ -475,137 +512,553 @@ function AnalysisPanel({ active, project, sessionId, onBegin }) {
 /* ------------------------------------------------------------------ */
 /* Learning                                                            */
 /* ------------------------------------------------------------------ */
-function LearningPanel({ active, onFinish }) {
+function LearningPanel({ active, sessionId, concepts, difficulty, onFinish }) {
+  const [currentQ, setCurrentQ] = useState(null);
+  const [history, setHistory] = useState([]);
   const [answer, setAnswer] = useState("");
-  const [submitted, setSubmitted] = useState(false);
-  const [questionsDone, setQuestionsDone] = useState(3);
-  const taRef = useRef(null);
+  const [feedback, setFeedback] = useState(null);
+  const [loadingQ, setLoadingQ] = useState(false);
+  const [loadingA, setLoadingA] = useState(false);
+  const [conceptIndex, setConceptIndex] = useState(0);
+  const [attempts, setAttempts] = useState(0);
+  const [codeMode, setCodeMode] = useState(false);
+  const [error, setError] = useState(null);
+  const [hintsUsed, setHintsUsed] = useState(0);
+  const [activeHint, setActiveHint] = useState(null);
+  const [loadingHint, setLoadingHint] = useState(false);
+  const [researchMode, setResearchMode] = useState(null);
+  const [researchData, setResearchData] = useState(null);
+  const [researchAnswer, setResearchAnswer] = useState("");
+  const [skippedIndices, setSkippedIndices] = useState(() => new Set());
+  const [breakdown, setBreakdown] = useState(null);
+  const [loadingBreakdown, setLoadingBreakdown] = useState(false);
+  const [floatBtn, setFloatBtn] = useState(null);
+  const [breakdownSelection, setBreakdownSelection] = useState(null);
+  const handleSubmitRef = useRef(null);
+  const codeRef = useRef(null);
 
-  useEffect(() => {
-    if (!active) { setAnswer(""); setSubmitted(false); }
-  }, [active]);
+  const totalConcepts = concepts.length || 1;
+  const currentConcept = concepts[conceptIndex]?.title || "";
 
-  const handleSubmit = () => {
-    if (!answer.trim() || submitted) return;
-    setSubmitted(true);
+  const fetchQuestion = async (convHistory, concept, isFollowup, attemptNum, extraParams = {}) => {
+    setLoadingQ(true);
+    setError(null);
+    setBreakdown(null);
+    setBreakdownSelection(null);
+    setFloatBtn(null);
+    try {
+      const res = await fetch("/api/question", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          conversation_history: convHistory,
+          current_concept: concept,
+          is_followup: isFollowup,
+          attempt_num: attemptNum,
+          difficulty,
+          ...extraParams,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to load question");
+      setCurrentQ(data);
+      setCodeMode(false);
+    } catch (err) {
+      setError(String(err.message));
+    } finally {
+      setLoadingQ(false);
+    }
   };
 
   useEffect(() => {
+    if (!active || !sessionId) return;
+    setCurrentQ(null); setHistory([]); setAnswer(""); setFeedback(null);
+    setConceptIndex(0); setAttempts(0); setCodeMode(false); setError(null);
+    setHintsUsed(0); setActiveHint(null);
+    setResearchMode(null); setResearchData(null); setResearchAnswer("");
+    setSkippedIndices(new Set());
+    fetchQuestion([], concepts[0]?.title || "", false, 1);
+  }, [active, sessionId]);
+
+  const handleSubmit = async () => {
+    if (!answer.trim() || loadingA || loadingQ || !currentQ || feedback) return;
+    setLoadingA(true);
+    setError(null);
+    const newAttempts = attempts + 1;
+    const exchangeHistory = [
+      ...history,
+      { role: "assistant", content: currentQ.question },
+      { role: "user", content: answer.trim() },
+    ];
+    try {
+      const res = await fetch("/api/answer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          conversation_history: exchangeHistory,
+          attempt_num: newAttempts,
+          difficulty,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to submit answer");
+      setAttempts(newAttempts);
+      setFeedback(data);
+      setHistory([...exchangeHistory, { role: "assistant", content: data.feedback }]);
+    } catch (err) {
+      setError(String(err.message));
+    } finally {
+      setLoadingA(false);
+    }
+  };
+  handleSubmitRef.current = handleSubmit;
+
+  const findNextConcept = (fromIdx, skipped) => {
+    for (let i = fromIdx + 1; i < totalConcepts; i++) {
+      if (!skipped.has(i)) return i;
+    }
+    return null;
+  };
+
+  const advanceTo = async (nextIdx) => {
+    setConceptIndex(nextIdx);
+    setAttempts(0);
+    setAnswer(""); setFeedback(null); setCurrentQ(null); setCodeMode(false);
+    setHintsUsed(0); setActiveHint(null);
+    setResearchMode(null); setResearchData(null); setResearchAnswer("");
+    await fetchQuestion(history, concepts[nextIdx]?.title || "", false, 1);
+  };
+
+  const handleNextConcept = async () => {
+    const nextIdx = findNextConcept(conceptIndex, skippedIndices);
+    if (nextIdx === null) { onFinish(); return; }
+    await advanceTo(nextIdx);
+  };
+
+  const handleSkip = async () => {
+    if (loadingQ || loadingA || submitted) return;
+    const newSkipped = new Set(skippedIndices);
+    newSkipped.add(conceptIndex);
+    setSkippedIndices(newSkipped);
+    fetch("/api/skip", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, concept: currentConcept }),
+    }).catch(() => {});
+    const nextIdx = findNextConcept(conceptIndex, newSkipped);
+    if (nextIdx === null) { onFinish(); return; }
+    await advanceTo(nextIdx);
+  };
+
+  const handleRetry = async () => {
+    setAnswer(""); setFeedback(null); setCurrentQ(null); setCodeMode(false);
+    setActiveHint(null);
+    setResearchMode(null); setResearchData(null); setResearchAnswer("");
+    await fetchQuestion(history, currentConcept, true, attempts + 1);
+  };
+
+  const handleGetHint = async () => {
+    if (hintsUsed >= 2 || loadingHint || !currentQ || submitted) return;
+    if (hintsUsed === 0 && currentQ.hint) {
+      setActiveHint(currentQ.hint);
+      setHintsUsed(1);
+      return;
+    }
+    setLoadingHint(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/hint", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          question: currentQ.question,
+          concept: currentQ.concept,
+          difficulty,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to get hint");
+      setActiveHint(data.hint);
+      setHintsUsed(h => h + 1);
+    } catch (err) {
+      setError(String(err.message));
+    } finally {
+      setLoadingHint(false);
+    }
+  };
+
+  const handleResearch = async () => {
+    if (researchMode || !currentQ || submitted) return;
+    setResearchMode("fetching");
+    setError(null);
+    try {
+      const res = await fetch("/api/research", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          question: currentQ.question,
+          concept: currentQ.concept,
+          difficulty,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to get research");
+      setResearchData(data);
+      setResearchMode("active");
+    } catch (err) {
+      setError(String(err.message));
+      setResearchMode(null);
+    }
+  };
+
+  const handleResearchDone = () => {
+    setResearchMode("done_prompt");
+    setResearchAnswer("");
+  };
+
+  const handleCodeSelect = () => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.toString().trim()) { setFloatBtn(null); return; }
+    if (!codeRef.current?.contains(sel.anchorNode)) { setFloatBtn(null); return; }
+    const range = sel.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+    setFloatBtn({
+      x: Math.round(rect.left + rect.width / 2),
+      y: Math.round(rect.top),
+      selectedText: sel.toString().trim(),
+    });
+  };
+
+  const handleBreakdown = async (selectedText) => {
+    setFloatBtn(null);
+    setBreakdown(null);
+    setBreakdownSelection(selectedText);
+    setLoadingBreakdown(true);
+    try {
+      const res = await fetch("/api/breakdown", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          selected_text: selectedText,
+          code_block: currentQ?.code_block || "",
+          question: currentQ?.question || "",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to break down");
+      setBreakdown(data.breakdown);
+    } catch (err) {
+      setError(String(err.message));
+    } finally {
+      setLoadingBreakdown(false);
+    }
+  };
+
+  const handleResearchReturn = async () => {
+    if (!researchAnswer.trim() || loadingQ) return;
+    const finding = researchAnswer.trim();
+    const researchId = researchData?.research_id;
+    const resourceUrl = researchData?.resource_url;
+    const newHistory = [
+      ...history,
+      { role: "assistant", content: `I've sent you to research: ${resourceUrl}. What did you find?` },
+      { role: "user", content: finding },
+    ];
+    setHistory(newHistory);
+    setResearchMode(null);
+    setResearchData(null);
+    setResearchAnswer("");
+    setCurrentQ(null);
+    setAnswer("");
+    setFeedback(null);
+    await fetchQuestion(newHistory, currentConcept, false, attempts, {
+      is_research_return: true,
+      research_id: researchId,
+      research_finding: finding,
+    });
+  };
+
+  useEffect(() => {
+    const onSelChange = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) setFloatBtn(null);
+    };
+    const onScroll = () => setFloatBtn(null);
+    document.addEventListener('selectionchange', onSelChange);
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      document.removeEventListener('selectionchange', onSelChange);
+      window.removeEventListener('scroll', onScroll);
+    };
+  }, []);
+
+  useEffect(() => {
     const onKey = (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-        handleSubmit();
-      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") handleSubmitRef.current?.();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [answer, submitted]);
+  }, []);
 
-  const progressPct = ((questionsDone + (submitted ? 1 : 0)) / QUESTION.total) * 100;
+  const submitted = !!feedback;
+  const isLastConcept = findNextConcept(conceptIndex, skippedIndices) === null;
+  const progressPct = (conceptIndex / totalConcepts) * 100;
+  const showRetry = submitted && feedback.score !== "correct" && attempts < 3;
+  const verdictIcon = !feedback ? "" : feedback.score === "correct" ? "✓" : feedback.score === "wrong" ? "✕" : "⚠ ";
+  const toolbarBtnStyle = { fontSize: 11.5, padding: "3px 10px", lineHeight: 1.4 };
 
   return (
     <section className={`panel ${active ? "active" : ""}`} aria-hidden={!active}>
       <div className="eyebrow">Step 03 · Prove you own it</div>
 
       <div className="session-bar">
-        <div className="label">Question <b>{QUESTION.num}</b> of {QUESTION.total}</div>
+        <div className="label">Concept <b>{conceptIndex + 1}</b> of {totalConcepts}</div>
         <div className="bar" style={{flex: 1, maxWidth: 280, height: 6, background: "var(--bg-2)", borderRadius: 3}}>
           <i style={{ width: `${progressPct}%`, display:"block", height:"100%", background:"var(--accent)", borderRadius: 3, transition:"width .4s ease" }} />
         </div>
         <div className="time">
-          <span className="dot" /> session 04:18 · streak 2
+          <span className="dot" /> {currentQ ? `concept: ${currentQ.concept}` : "loading…"}
         </div>
       </div>
+
+      {error && (
+        <div style={{ margin: "16px 0", padding: "10px 14px", background: "oklch(0.72 0.18 25 / 0.1)", border: "1px solid oklch(0.45 0.12 25)", borderRadius: 7, fontFamily: "var(--mono)", fontSize: 13, color: "var(--danger)" }}>
+          ⚠ {error}
+        </div>
+      )}
 
       <div className="qcard">
         <div className="qcard-head">
           <div className="left">
-            <span className="num">Q{String(QUESTION.num).padStart(2, "0")}</span>
-            <span className="topic">{QUESTION.topic}</span>
+            <span className="num">C{String(conceptIndex + 1).padStart(2, "0")}</span>
+            <span className="topic">{loadingQ ? "…" : (currentQ?.concept || "—")}</span>
+            {currentQ?.question_type && (
+              <span className={`qt-badge qt-${currentQ.question_type}`}>
+                {QT_LABELS[currentQ.question_type] || currentQ.question_type}
+              </span>
+            )}
+            {attempts > 0 && <span style={{color:"var(--warn)", fontSize:11, fontFamily:"var(--mono)"}}>attempt {attempts}/3</span>}
           </div>
           <div className="diff">
-            difficulty
+            depth
             <span className="pips">
-              {[0,1,2,3].map(i => <span key={i} className={`pip ${i < QUESTION.difficulty ? "on" : ""}`} />)}
+              {[0,1,2].map(i => <span key={i} className={`pip ${i < (currentQ?.depth_level || 1) ? "on" : ""}`} />)}
             </span>
           </div>
         </div>
         <div className="qcard-body">
-          <p className="prompt">{QUESTION.prompt}</p>
-          <p className="prompt-sub">{QUESTION.promptSub}</p>
-
-          <div className="code">
-            <div className="code-head">
-              <span className="file"><span className="path">{QUESTION.file}</span>{QUESTION.filename}</span>
-              <span className="lang">{QUESTION.lang}</span>
-            </div>
-            <pre>{QUESTION.code.map((row, i) => (
-              <span key={i} className={row.hi ? "hi" : ""}>
-                <span className="ln">{row.ln}</span>
-                <span dangerouslySetInnerHTML={{__html: row.html || " "}} />
-                {"\n"}
-              </span>
-            ))}</pre>
-          </div>
-
-          <div className="answer-area">
-            <textarea
-              ref={taRef}
-              className="textarea mono"
-              placeholder={"// Type your answer. Plain English is fine; pseudo-code is great."}
-              value={answer}
-              onChange={(e) => setAnswer(e.target.value)}
-              disabled={submitted}
-            />
-            <div className="answer-toolbar">
-              <div className="pills">
-                <span className="pill active">Plain text</span>
-                <span className="pill">Code block</span>
-                <span className="pill">Mark unsure</span>
+          {currentQ?.code_block && (
+            <>
+              <div className="code" ref={codeRef} onMouseUp={handleCodeSelect}>
+                <div className="code-head">
+                  <span className="file">{currentQ.file_name || "snippet"}</span>
+                  <span className="lang">code</span>
+                </div>
+                <pre>{currentQ.code_block.split("\n").map((line, i) => {
+                  const origLine = (currentQ.start_line || 1) + i;
+                  const hi = (currentQ.highlight_lines || []).includes(origLine);
+                  return (
+                    <span key={i} className={hi ? "hi" : ""}>
+                      <span className="ln">{origLine}</span>
+                      {line}{"\n"}
+                    </span>
+                  );
+                })}</pre>
               </div>
-              <span>
-                <span className="kbd" style={{padding:"2px 5px", border:"1px solid var(--border)", borderRadius:3, color:"var(--text-3)"}}>⌘↵</span>
-                {" "}to submit
-              </span>
-            </div>
-          </div>
+              {(loadingBreakdown || breakdown) && (
+                <div className="breakdown-card">
+                  <div className="breakdown-head">
+                    <span className="breakdown-label">breakdown</span>
+                    {breakdownSelection && (
+                      <span className="breakdown-selection">{breakdownSelection}</span>
+                    )}
+                    {breakdown && !loadingBreakdown && (
+                      <button className="breakdown-close"
+                        onClick={() => { setBreakdown(null); setBreakdownSelection(null); }}>×</button>
+                    )}
+                  </div>
+                  <div className="breakdown-body">
+                    {loadingBreakdown
+                      ? <span style={{color:"var(--text-3)"}}>Breaking it down…</span>
+                      : <span dangerouslySetInnerHTML={{__html: renderMarkdown(breakdown || "")}} />
+                    }
+                  </div>
+                </div>
+              )}
+            </>
+          )}
 
-          <div className={`feedback ${submitted ? "show" : ""}`}>
-            <div className="fb-head">
-              <span className={`verdict ${QUESTION.feedback.verdict}`}>
-                {QUESTION.feedback.verdict === "partial" ? "⚠  Close, but missing detail" : "✓  Correct"}
-              </span>
-              <span className="grade">{QUESTION.feedback.grade}</span>
+          <p className="prompt" style={{marginTop: currentQ?.code_block ? 18 : 0}}>
+            {loadingQ
+              ? <span style={{color:"var(--text-3)"}}>Generating question…</span>
+              : <span dangerouslySetInnerHTML={{__html: renderMarkdown(currentQ?.question || "")}} />}
+          </p>
+          {researchMode && (
+            <div className="research-card">
+              {researchMode === "fetching" && (
+                <div className="research-head">
+                  <span className="research-label">resource</span>
+                  <span style={{color:"var(--text-3)"}}>Finding the right resource…</span>
+                </div>
+              )}
+              {researchMode === "active" && researchData && (
+                <>
+                  <div className="research-head">
+                    <span className="research-label">resource</span>
+                    <span>Go read this, then come back when you're ready.</span>
+                  </div>
+                  <a href={researchData.resource_url} target="_blank" rel="noopener noreferrer"
+                    className="research-link">{researchData.resource_url}</a>
+                  <p className="research-look">
+                    <span className="look-label">look for</span>{researchData.look_for}
+                  </p>
+                  <button className="btn btn-primary" style={{marginTop: 4}} onClick={handleResearchDone}>
+                    Done — I'm back
+                  </button>
+                </>
+              )}
+              {researchMode === "done_prompt" && (
+                <>
+                  <p className="research-prompt">What did you find?</p>
+                  <textarea
+                    className="textarea mono"
+                    style={{display:"block", width:"100%", marginBottom:12, minHeight:80,
+                      background:"var(--bg-2)", border:"1px solid var(--border-2)",
+                      borderRadius:6, padding:"10px 12px", color:"var(--text)", resize:"vertical"}}
+                    placeholder="// Describe what you learned…"
+                    value={researchAnswer}
+                    onChange={(e) => setResearchAnswer(e.target.value)}
+                  />
+                  <button className="btn btn-primary"
+                    onClick={handleResearchReturn}
+                    disabled={!researchAnswer.trim() || loadingQ}>
+                    {loadingQ ? "Loading next question…" : "Continue learning"}
+                  </button>
+                </>
+              )}
             </div>
-            <div className="fb-body">
-              <h5>// CLAUDE'S READ</h5>
-              {QUESTION.feedback.paragraphs.map((p, i) => (
-                <p key={i} dangerouslySetInnerHTML={{__html: p}} />
-              ))}
-              <div className="ref">
-                <b>see</b> {QUESTION.feedback.reference.file} · {QUESTION.feedback.reference.line}
+          )}
+
+          {!researchMode && (
+            <>
+              {activeHint && !submitted && (
+                <div className="hint-box">
+                  <span className="hint-label">nudge</span>
+                  <span dangerouslySetInnerHTML={{__html: renderMarkdown(activeHint)}} />
+                </div>
+              )}
+
+              <div className={`answer-area${codeMode ? " code-mode" : ""}`}>
+                <textarea
+                  className="textarea mono"
+                  placeholder={codeMode ? "// Write your code answer here…" : "// Type your answer. Plain English is fine; pseudo-code is great."}
+                  value={answer}
+                  onChange={(e) => setAnswer(e.target.value)}
+                  disabled={submitted || loadingQ || loadingA}
+                />
+                <div className="answer-toolbar">
+                  <div className="pills">
+                    <span className={`pill ${!codeMode ? "active" : ""}`}
+                      onClick={() => !submitted && setCodeMode(false)}>Plain text</span>
+                    <span className={`pill ${codeMode ? "active" : ""}`}
+                      onClick={() => !submitted && setCodeMode(true)}>Code block</span>
+                  </div>
+                  <div style={{display:"flex", alignItems:"center", gap:8}}>
+                    <button className="btn btn-ghost" onClick={handleGetHint}
+                      disabled={submitted || hintsUsed >= 2 || loadingHint || !currentQ}
+                      style={toolbarBtnStyle}>
+                      {loadingHint ? "…" : hintsUsed >= 2 ? "No hints left" : hintsUsed === 1 ? "Get Hint (1 left)" : "Get Hint"}
+                    </button>
+                    <button className="btn btn-ghost" onClick={handleResearch}
+                      disabled={submitted || !!researchMode || !currentQ}
+                      style={toolbarBtnStyle}>
+                      Research
+                    </button>
+                    <span>
+                      <span className="kbd" style={{padding:"2px 5px", border:"1px solid var(--border)", borderRadius:3, color:"var(--text-3)"}}>⌘↵</span>
+                      {" "}to submit
+                    </span>
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
 
-          <div className="footer-bar">
-            <div className="left">
-              {submitted
-                ? <>Logged. <b>3 right</b> · <b>1 partial</b> so far.</>
-                : <>Take your time. There's no penalty for getting it wrong.</>
-              }
-            </div>
-            <div className="row">
-              <button className="btn btn-ghost">Skip</button>
-              {submitted
-                ? <button className="btn btn-primary" onClick={() => { setQuestionsDone(QUESTION.total - 1); onFinish(); }}>
-                    Continue <span className="kbd">↵</span>
-                  </button>
-                : <button className="btn btn-primary" onClick={handleSubmit} disabled={!answer.trim()}>
-                    Submit answer <span className="kbd">⌘↵</span>
-                  </button>
-              }
-            </div>
-          </div>
+              <div className={`feedback ${submitted ? "show" : ""}`}>
+                {feedback && (
+                  <>
+                    <div className="fb-head">
+                      <span className={`verdict ${feedback.score}`}>
+                        {verdictIcon} {feedback.verdict_label || feedback.score}
+                      </span>
+                      <span className="grade">
+                        {attempts >= 3 && feedback.score !== "correct" ? "3/3 attempts" : `attempt ${attempts}/3`}
+                      </span>
+                    </div>
+                    <div className="fb-body">
+                      <h5>// CLAUDE'S READ</h5>
+                      <p dangerouslySetInnerHTML={{__html: renderMarkdown(feedback.feedback)}} />
+                      {feedback.explanation && (
+                        <>
+                          <h5 style={{marginTop: 16}}>// EXPLANATION</h5>
+                          <p dangerouslySetInnerHTML={{__html: renderMarkdown(feedback.explanation)}} />
+                          {feedback.resource && (
+                            <div className="ref">
+                              <b>learn more</b>{" → "}
+                              <a href={feedback.resource} target="_blank" rel="noopener noreferrer"
+                                style={{color:"var(--accent)", fontFamily:"var(--mono)", fontSize:12}}>
+                                {feedback.resource}
+                              </a>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="footer-bar">
+                <div className="left">
+                  {loadingA ? "Evaluating your answer…"
+                    : submitted && showRetry
+                      ? `${3 - attempts} attempt${3 - attempts !== 1 ? "s" : ""} left on this concept.`
+                      : submitted
+                        ? `Concept ${conceptIndex + 1} of ${totalConcepts} done.`
+                        : "Take your time. No penalty for getting it wrong."}
+                </div>
+                <div className="row">
+                  <button className="btn btn-ghost" onClick={handleSkip} disabled={loadingQ || loadingA || submitted}>Skip</button>
+                  {submitted
+                    ? showRetry
+                      ? <button className="btn btn-primary" onClick={handleRetry} disabled={loadingQ}>
+                          Try again <span className="kbd">↵</span>
+                        </button>
+                      : <button className="btn btn-primary" onClick={handleNextConcept} disabled={loadingQ}>
+                          {isLastConcept ? <>Finish <span className="kbd">↵</span></> : <>Next concept <span className="kbd">↵</span></>}
+                        </button>
+                    : <button className="btn btn-primary" onClick={handleSubmit}
+                        disabled={!answer.trim() || loadingQ || loadingA}>
+                        {loadingA ? "Evaluating…" : <>Submit answer <span className="kbd">⌘↵</span></>}
+                      </button>
+                  }
+                </div>
+              </div>
+            </>
+          )}
+          {floatBtn && !loadingBreakdown && (
+            <button
+              className="float-breakdown-btn"
+              style={{ left: floatBtn.x, top: floatBtn.y }}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleBreakdown(floatBtn.selectedText)}
+            >
+              Break it down
+            </button>
+          )}
         </div>
       </div>
     </section>
@@ -709,6 +1162,10 @@ function App() {
   const [project, setProject] = useState("acme-chat-app");
   const [files, setFiles] = useState(MOCK_FILES);
   const [sessionId, setSessionId] = useState(null);
+  const [analysisData, setAnalysisData] = useState(null);
+  const [difficulty, setDifficulty] = useState("junior");
+
+  const goTo = (p) => { window.scrollTo({ top: 0, behavior: "smooth" }); setPanel(p); };
 
   return (
     <div className="app">
@@ -721,23 +1178,29 @@ function App() {
             setProject={setProject}
             files={files}
             setFiles={setFiles}
-            onStart={(sid) => { setSessionId(sid); setPanel("analysis"); }}
+            onStart={(sid) => { setSessionId(sid); goTo("analysis"); }}
           />
           <AnalysisPanel
             active={panel === "analysis"}
             project={project}
             sessionId={sessionId}
-            onBegin={() => setPanel("learning")}
+            difficulty={difficulty}
+            onDifficultyChange={setDifficulty}
+            onAnalysisComplete={setAnalysisData}
+            onBegin={() => goTo("learning")}
           />
           <LearningPanel
             active={panel === "learning"}
-            onFinish={() => setPanel("results")}
+            sessionId={sessionId}
+            concepts={analysisData?.concepts || []}
+            difficulty={difficulty}
+            onFinish={() => goTo("results")}
           />
           <ResultsPanel
             active={panel === "results"}
             project={project}
-            onAgain={() => setPanel("learning")}
-            onReset={() => setPanel("upload")}
+            onAgain={() => goTo("learning")}
+            onReset={() => goTo("upload")}
           />
         </div>
       </main>
